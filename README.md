@@ -1,6 +1,6 @@
 # llm-quota-taskbar
 
-Single-process native Rust Windows 10/11 taskbar widget showing **Claude** (terracotta) and **Google Gemini / Antigravity** (blue) 5-hour and 7-day plan usage side by side.
+Single-process native Rust Windows 10/11 taskbar widget showing **Claude** (terracotta) and **Google Gemini / Antigravity** (blue) 5-hour and 7-day plan usage side by side. Built around auto-hide.
 
 ```text
 | 5h  ▮▮▮▮▮▯▯▯▯▯  51% · 3h58m    | 5h  ▮▮▯▯▯▯▯▯▯▯  20% · 4h26m
