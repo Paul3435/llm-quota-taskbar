@@ -1,4 +1,4 @@
-//! Claude + Google Gemini (Antigravity) quota widget embedded directly in the Windows taskbar.
+//! Claude + Google Gemini (Antigravity) + ChatGPT (Codex) quota widget embedded directly in the Windows taskbar.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -6,6 +6,8 @@ mod config;
 mod model;
 mod state;
 
+#[cfg(windows)]
+mod chatgpt_api;
 #[cfg(windows)]
 mod claude_api;
 #[cfg(windows)]
@@ -52,40 +54,68 @@ fn now_secs() -> i64 {
 }
 
 #[cfg(windows)]
+fn format_usage_summary(u: &model::ProviderUsage, now: i64) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = u.session {
+        parts.push(format!(
+            "5h: {}",
+            model::format_limit(&s, now, model::DisplayMode::Used)
+        ));
+    }
+    if let Some(w) = u.weekly {
+        parts.push(format!(
+            "7d: {}",
+            model::format_limit(&w, now, model::DisplayMode::Used)
+        ));
+    }
+    if let Some(plan) = &u.plan {
+        parts.push(format!("plan={plan}"));
+    }
+    parts.join(" | ")
+}
+
+#[cfg(windows)]
 fn cli_probe() {
     attach_parent_console();
     let now = now_secs();
     let t_claude = std::thread::spawn(|| {
         let t0 = std::time::Instant::now();
-        let r = claude_api::fetch_usage();
-        (r, t0.elapsed())
+        (claude_api::fetch_usage(), t0.elapsed())
     });
     let t_google = std::thread::spawn(|| {
         let t0 = std::time::Instant::now();
-        let r = google_api::fetch_usage();
-        (r, t0.elapsed())
+        (google_api::fetch_usage(), t0.elapsed())
+    });
+    let t_chatgpt = std::thread::spawn(|| {
+        let t0 = std::time::Instant::now();
+        (chatgpt_api::fetch_usage(), t0.elapsed())
     });
 
     match t_claude.join().unwrap() {
         (Ok(u), dt) => println!(
-            "[Claude] OK in {}ms | 5h: {} | 7d: {}",
+            "[Claude]  OK in {}ms | {}",
             dt.as_millis(),
-            model::format_limit(&u.session, now, model::DisplayMode::Used),
-            model::format_limit(&u.weekly, now, model::DisplayMode::Used),
+            format_usage_summary(&u, now)
         ),
-        (Err(e), dt) => println!("[Claude] ERR in {}ms: {}", dt.as_millis(), e.message()),
+        (Err(e), dt) => println!("[Claude]  ERR in {}ms: {}", dt.as_millis(), e.message()),
     }
 
     match t_google.join().unwrap() {
         (Ok(u), dt) => println!(
-            "[Google] OK in {}ms | 5h: {} ({:.0}% left) | 7d: {} ({:.0}% left)",
+            "[Google]  OK in {}ms | {}",
             dt.as_millis(),
-            model::format_limit(&u.session, now, model::DisplayMode::Used),
-            u.session.displayed_percent(model::DisplayMode::Remaining),
-            model::format_limit(&u.weekly, now, model::DisplayMode::Used),
-            u.weekly.displayed_percent(model::DisplayMode::Remaining),
+            format_usage_summary(&u, now)
         ),
-        (Err(e), dt) => println!("[Google] ERR in {}ms: {e}", dt.as_millis()),
+        (Err(e), dt) => println!("[Google]  ERR in {}ms: {e}", dt.as_millis()),
+    }
+
+    match t_chatgpt.join().unwrap() {
+        (Ok(u), dt) => println!(
+            "[ChatGPT] OK in {}ms | {}",
+            dt.as_millis(),
+            format_usage_summary(&u, now)
+        ),
+        (Err(e), dt) => println!("[ChatGPT] ERR in {}ms: {}", dt.as_millis(), e.message()),
     }
 }
 
@@ -95,6 +125,7 @@ fn cli_render_preview(path: &std::path::Path) {
     let now = now_secs();
     let t_claude = std::thread::spawn(claude_api::fetch_usage);
     let t_google = std::thread::spawn(google_api::fetch_usage);
+    let t_chatgpt = std::thread::spawn(chatgpt_api::fetch_usage);
 
     let mut snap = state::AppSnapshot::default();
     match t_claude.join().unwrap() {
@@ -111,6 +142,13 @@ fn cli_render_preview(path: &std::path::Path) {
         }
         Err(e) => snap.google.error = Some(e),
     }
+    match t_chatgpt.join().unwrap() {
+        Ok(u) => {
+            snap.chatgpt.usage = Some(u);
+            snap.chatgpt.last_ok_epoch = Some(now);
+        }
+        Err(e) => snap.chatgpt.error = Some(e.message()),
+    }
 
     match render::render_preview_bmp(path, &snap, now, 1.0) {
         Ok(()) => println!("Rendered preview to {}", path.display()),
@@ -120,17 +158,18 @@ fn cli_render_preview(path: &std::path::Path) {
 
 #[cfg(windows)]
 mod app {
+    use crate::chatgpt_api;
     use crate::claude_api::{self, wide, FetchError};
     use crate::config::Config;
     use crate::google_api;
     use crate::model::{self, DisplayMode, Limit, Provider};
     use crate::render::{self, RenderCache};
-    use crate::state::{self, AppSnapshot, ProviderSnapshot};
+    use crate::state::{self, AppSnapshot, ProviderSnapshot, WakeSignal};
     use std::cell::RefCell;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -149,9 +188,10 @@ mod app {
     const CMD_REFRESH_ALL: usize = 101;
     const CMD_REFRESH_CLAUDE: usize = 102;
     const CMD_REFRESH_GOOGLE: usize = 103;
-    const CMD_VIEW_BOTH: usize = 110;
-    const CMD_VIEW_CLAUDE: usize = 111;
-    const CMD_VIEW_GOOGLE: usize = 112;
+    const CMD_REFRESH_CHATGPT: usize = 104;
+    const CMD_TOGGLE_CLAUDE: usize = 110;
+    const CMD_TOGGLE_GOOGLE: usize = 111;
+    const CMD_TOGGLE_CHATGPT: usize = 112;
     const CMD_TOGGLE_REMAINING: usize = 120;
     const CMD_SNAP_WEATHER: usize = 130;
     const CMD_QUIT: usize = 199;
@@ -166,7 +206,7 @@ mod app {
     static TASKBAR_LEFT: AtomicI32 = AtomicI32::new(0);
     static SCALE_BITS: AtomicU32 = AtomicU32::new(0);
     static HEIGHT: AtomicI32 = AtomicI32::new(40);
-    static WIDTH: AtomicI32 = AtomicI32::new(540);
+    static WIDTH: AtomicI32 = AtomicI32::new(788);
     static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
     static IS_CHILD: AtomicBool = AtomicBool::new(false);
     static HWND_RAW: AtomicUsize = AtomicUsize::new(0);
@@ -263,8 +303,8 @@ mod app {
 
         unsafe extern "system" fn enum_cb(child: HWND, lp: LPARAM) -> BOOL {
             let acc = &mut *(lp as *mut Acc);
-            // Inspect only direct visible children of Shell_TrayWnd (e.g. DynamicContent2, TrayNotifyWnd).
-            if child == acc.self_hwnd || GetParent(child) != acc.tray || IsWindowVisible(child) == 0 {
+            if child == acc.self_hwnd || GetParent(child) != acc.tray || IsWindowVisible(child) == 0
+            {
                 return 1;
             }
             let mut r: RECT = zeroed();
@@ -276,7 +316,6 @@ mod app {
                 return 1;
             }
             let cx = r.left - acc.tb_left;
-            // Only consider controls anchored in the right half of the taskbar.
             if cx >= acc.tb_w / 2 && cx < acc.min_right_x {
                 acc.min_right_x = cx;
                 acc.found = true;
@@ -301,8 +340,6 @@ mod app {
         Some((acc.min_right_x - widget_w - gap).clamp(0, (tb_w - widget_w).max(0)))
     }
 
-    /// Computes initial X: auto-docks left of Weather/Tray when `dock_left_of_tray` is on,
-    /// otherwise uses the saved manual offset clamped to taskbar bounds.
     unsafe fn initial_offset(tray: HWND, tb: &RECT, cfg: &Config, widget_w: i32) -> i32 {
         let tb_w = (tb.right - tb.left).max(widget_w);
         if cfg.dock_left_of_tray {
@@ -375,7 +412,6 @@ mod app {
                 .or(current_x)
                 .unwrap_or_else(|| initial_offset(tray, &tb, &cfg, w))
         } else if let Some(saved) = cfg.offset_x {
-            // Keep right edge anchored when toggling between 1 and 2 providers.
             let adjusted = if old_w > 0 && old_w != w {
                 saved + old_w - w
             } else {
@@ -436,7 +472,6 @@ mod app {
     }
 
     fn format_local_clock(unix_secs: i64, now: i64) -> String {
-        // Windows FILETIME epoch is 1601-01-01 (11644473600 seconds before 1970-01-01).
         let ft_100ns = (unix_secs.saturating_add(11_644_473_600) as u64).saturating_mul(10_000_000);
         let utc_ft = FILETIME {
             dwLowDateTime: ft_100ns as u32,
@@ -465,7 +500,7 @@ mod app {
 
     fn format_provider_tooltip(name: &str, snap: &ProviderSnapshot, now: i64) -> String {
         let mut lines = Vec::new();
-        match snap.usage {
+        match &snap.usage {
             Some(u) => {
                 let fmt_win = |tag: &str, l: &Limit| {
                     let used = l.percent_used.round() as i32;
@@ -488,13 +523,22 @@ mod app {
                         None => format!("  {tag}: {used}% used ({rem}% left)"),
                     }
                 };
+                let plan = u
+                    .plan
+                    .as_deref()
+                    .map(|p| format!(" [{p}]"))
+                    .unwrap_or_default();
                 let age = snap
                     .last_ok_epoch
                     .map(|t| format!(" (updated {})", model::format_age(now - t)))
                     .unwrap_or_default();
-                lines.push(format!("{name}{age}"));
-                lines.push(fmt_win("5h", &u.session));
-                lines.push(fmt_win("7d", &u.weekly));
+                lines.push(format!("{name}{plan}{age}"));
+                if let Some(s) = u.session {
+                    lines.push(fmt_win("5h", &s));
+                }
+                if let Some(w) = u.weekly {
+                    lines.push(fmt_win("7d", &w));
+                }
                 if let Some(err) = &snap.error {
                     lines.push(format!("  warning: {err}"));
                 }
@@ -514,6 +558,9 @@ mod app {
         }
         if snap.config.show_google {
             parts.push(format_provider_tooltip("Google (Gemini)", &snap.google, now));
+        }
+        if snap.config.show_chatgpt {
+            parts.push(format_provider_tooltip("ChatGPT (Codex)", &snap.chatgpt, now));
         }
         parts.join("\r\n")
     }
@@ -542,7 +589,7 @@ mod app {
         if tt.is_null() {
             return;
         }
-        SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 420);
+        SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 440);
 
         let mut text = wide("Loading quota…");
         let mut ti: TTTOOLINFOW = zeroed();
@@ -571,20 +618,29 @@ mod app {
     }
 
     fn menu_summary_line(name: &str, snap: &ProviderSnapshot, now: i64) -> String {
-        match snap.usage {
+        match &snap.usage {
             Some(u) => {
-                let s = model::format_limit(&u.session, now, DisplayMode::Used);
-                let w = model::format_limit(&u.weekly, now, DisplayMode::Used);
+                let mut wins = Vec::new();
+                if let Some(s) = u.session {
+                    wins.push(format!(
+                        "5h {}",
+                        model::format_limit(&s, now, DisplayMode::Used)
+                    ));
+                }
+                if let Some(w) = u.weekly {
+                    wins.push(format!(
+                        "7d {}",
+                        model::format_limit(&w, now, DisplayMode::Used)
+                    ));
+                }
+                let joined = wins.join(" | ");
                 if let Some(err) = &snap.error {
-                    format!("{name}: 5h {s} | 7d {w}  [! {err}]")
+                    format!("{name}: {joined}  [! {err}]")
                 } else {
-                    format!("{name}: 5h {s} | 7d {w}")
+                    format!("{name}: {joined}")
                 }
             }
-            None => format!(
-                "{name}: {}",
-                snap.error.as_deref().unwrap_or("loading…")
-            ),
+            None => format!("{name}: {}", snap.error.as_deref().unwrap_or("loading…")),
         }
     }
 
@@ -671,7 +727,6 @@ mod app {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             init_tooltip(hwnd, hinst);
 
-            // Refresh countdowns every 30s; low-frequency z-order / Explorer guard every 1s (idle when hidden).
             SetTimer(hwnd, TIMER_REPAINT, 30_000, None);
             SetTimer(hwnd, TIMER_GUARD, 1_000, None);
             TASKBAR_CREATED.store(
@@ -681,6 +736,7 @@ mod app {
 
             std::thread::spawn(claude_worker);
             std::thread::spawn(google_worker);
+            std::thread::spawn(chatgpt_worker);
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -697,7 +753,11 @@ mod app {
         }
     }
 
-    fn compute_wait_with_reset(base_secs: u64, usage: Option<model::ProviderUsage>, now: i64) -> u64 {
+    fn compute_wait_with_reset(
+        base_secs: u64,
+        usage: Option<&model::ProviderUsage>,
+        now: i64,
+    ) -> u64 {
         let Some(u) = usage else {
             return base_secs;
         };
@@ -710,25 +770,32 @@ mod app {
         base_secs
     }
 
-    fn claude_worker() {
+    fn http_provider_worker(
+        provider: Provider,
+        is_enabled: fn(&Config) -> bool,
+        fetch: fn() -> Result<model::ProviderUsage, FetchError>,
+        cred_mtime: fn() -> Option<SystemTime>,
+        wake: &'static WakeSignal,
+    ) {
         let mut seen_gen = 0u64;
         let mut backoff_429 = 300u64;
         let mut last_attempt = Instant::now() - Duration::from_secs(60);
 
         loop {
-            let enabled = state::snapshot().config.show_claude;
+            let enabled = is_enabled(&state::snapshot().config);
             let wait_secs = if !enabled {
                 3600
             } else {
-                state::set_fetching(Provider::Claude, true);
+                state::set_fetching(provider, true);
                 last_attempt = Instant::now();
                 let now = crate::now_secs();
-                match claude_api::fetch_usage() {
+                match fetch() {
                     Ok(u) => {
                         backoff_429 = 300;
-                        state::update_ok(Provider::Claude, u, now);
+                        let wait = compute_wait_with_reset(POLL_OK_SECS, Some(&u), now);
+                        state::update_ok(provider, u, now);
                         post_updated();
-                        compute_wait_with_reset(POLL_OK_SECS, Some(u), now)
+                        wait
                     }
                     Err(e) => {
                         let is_auth = matches!(e, FetchError::Auth(_));
@@ -741,12 +808,11 @@ mod app {
                             FetchError::Auth(_) => 90,
                             FetchError::Other(_) => POLL_RETRY_SECS,
                         };
-                        state::update_err(Provider::Claude, e.message());
+                        state::update_err(provider, e.message());
                         post_updated();
 
                         if is_auth {
-                            // Watch `.credentials.json` mtime lightly so recovery is instant after `claude`.
-                            let mtime0 = claude_api::credentials_mtime();
+                            let mtime0 = cred_mtime();
                             let deadline = Instant::now() + Duration::from_secs(wait);
                             loop {
                                 let rem = deadline.saturating_duration_since(Instant::now());
@@ -754,17 +820,13 @@ mod app {
                                     break;
                                 }
                                 let step = rem.min(Duration::from_secs(15));
-                                if state::shared()
-                                    .wake_claude
-                                    .wait_or_timeout(&mut seen_gen, step)
-                                {
-                                    if last_attempt.elapsed()
+                                if wake.wait_or_timeout(&mut seen_gen, step)
+                                    && last_attempt.elapsed()
                                         >= Duration::from_secs(MIN_MANUAL_INTERVAL_SECS)
-                                    {
-                                        break;
-                                    }
+                                {
+                                    break;
                                 }
-                                if claude_api::credentials_mtime() != mtime0 {
+                                if cred_mtime() != mtime0 {
                                     break;
                                 }
                             }
@@ -781,13 +843,33 @@ mod app {
                 if rem.is_zero() {
                     break;
                 }
-                let woken = state::shared().wake_claude.wait_or_timeout(&mut seen_gen, rem);
+                let woken = wake.wait_or_timeout(&mut seen_gen, rem);
                 if woken && last_attempt.elapsed() >= Duration::from_secs(MIN_MANUAL_INTERVAL_SECS)
                 {
                     break;
                 }
             }
         }
+    }
+
+    fn claude_worker() {
+        http_provider_worker(
+            Provider::Claude,
+            |c| c.show_claude,
+            claude_api::fetch_usage,
+            claude_api::credentials_mtime,
+            &state::shared().wake_claude,
+        );
+    }
+
+    fn chatgpt_worker() {
+        http_provider_worker(
+            Provider::ChatGpt,
+            |c| c.show_chatgpt,
+            chatgpt_api::fetch_usage,
+            chatgpt_api::credentials_mtime,
+            &state::shared().wake_chatgpt,
+        );
     }
 
     fn google_worker() {
@@ -806,9 +888,10 @@ mod app {
                 match google_api::fetch_usage() {
                     Ok(u) => {
                         fail_streak = 0;
+                        let wait = compute_wait_with_reset(POLL_OK_SECS, Some(&u), now);
                         state::update_ok(Provider::Google, u, now);
                         post_updated();
-                        compute_wait_with_reset(POLL_OK_SECS, Some(u), now)
+                        wait
                     }
                     Err(msg) => {
                         fail_streak = fail_streak.saturating_add(1);
@@ -838,19 +921,38 @@ mod app {
         }
     }
 
-    unsafe fn set_view(hwnd: HWND, show_claude: bool, show_google: bool) {
-        let prev = state::snapshot().config;
+    unsafe fn toggle_provider(hwnd: HWND, provider: Provider) {
+        let mut became_enabled = false;
+        let mut changed = false;
         state::with_state(|s| {
-            s.config.show_claude = show_claude;
-            s.config.show_google = show_google;
+            let cur = match provider {
+                Provider::Claude => s.config.show_claude,
+                Provider::Google => s.config.show_google,
+                Provider::ChatGpt => s.config.show_chatgpt,
+            };
+            // Never allow disabling the last visible provider.
+            if cur && s.config.visible_count() <= 1 {
+                return;
+            }
+            let next = !cur;
+            match provider {
+                Provider::Claude => s.config.show_claude = next,
+                Provider::Google => s.config.show_google = next,
+                Provider::ChatGpt => s.config.show_chatgpt = next,
+            }
             s.config.save();
+            became_enabled = next;
+            changed = true;
         });
-        apply_theme_and_geometry(hwnd, false);
-        if show_claude && !prev.show_claude {
-            state::shared().wake_claude.notify();
-        }
-        if show_google && !prev.show_google {
-            state::shared().wake_google.notify();
+        if changed {
+            apply_theme_and_geometry(hwnd, false);
+            if became_enabled {
+                match provider {
+                    Provider::Claude => state::shared().wake_claude.notify(),
+                    Provider::Google => state::shared().wake_google.notify(),
+                    Provider::ChatGpt => state::shared().wake_chatgpt.notify(),
+                }
+            }
         }
     }
 
@@ -859,34 +961,101 @@ mod app {
         let now = crate::now_secs();
         let menu = CreatePopupMenu();
 
-        // Live status summary lines (grayed/disabled header items).
         if snap.config.show_claude {
             let line = menu_summary_line("Claude", &snap.claude, now);
-            AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide(&line).as_ptr());
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_DISABLED | MF_GRAYED,
+                0,
+                wide(&line).as_ptr(),
+            );
         }
         if snap.config.show_google {
             let line = menu_summary_line("Google", &snap.google, now);
-            AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide(&line).as_ptr());
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_DISABLED | MF_GRAYED,
+                0,
+                wide(&line).as_ptr(),
+            );
+        }
+        if snap.config.show_chatgpt {
+            let line = menu_summary_line("ChatGPT", &snap.chatgpt, now);
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_DISABLED | MF_GRAYED,
+                0,
+                wide(&line).as_ptr(),
+            );
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
         AppendMenuW(menu, MF_STRING, CMD_REFRESH_ALL, wide("Refresh now").as_ptr());
-        AppendMenuW(menu, MF_STRING, CMD_REFRESH_CLAUDE, wide("Refresh Claude").as_ptr());
-        AppendMenuW(menu, MF_STRING, CMD_REFRESH_GOOGLE, wide("Refresh Google").as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_REFRESH_CLAUDE,
+            wide("Refresh Claude").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_REFRESH_GOOGLE,
+            wide("Refresh Google").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_REFRESH_CHATGPT,
+            wide("Refresh ChatGPT").as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-        let both_f = if snap.config.show_claude && snap.config.show_google { MF_CHECKED } else { 0 };
-        let c_only_f = if snap.config.show_claude && !snap.config.show_google { MF_CHECKED } else { 0 };
-        let g_only_f = if !snap.config.show_claude && snap.config.show_google { MF_CHECKED } else { 0 };
-        AppendMenuW(menu, MF_STRING | both_f, CMD_VIEW_BOTH, wide("Show Both (Claude + Google)").as_ptr());
-        AppendMenuW(menu, MF_STRING | c_only_f, CMD_VIEW_CLAUDE, wide("Show Claude only").as_ptr());
-        AppendMenuW(menu, MF_STRING | g_only_f, CMD_VIEW_GOOGLE, wide("Show Google only").as_ptr());
+        let claude_f = if snap.config.show_claude { MF_CHECKED } else { 0 };
+        let google_f = if snap.config.show_google { MF_CHECKED } else { 0 };
+        let chatgpt_f = if snap.config.show_chatgpt { MF_CHECKED } else { 0 };
+        AppendMenuW(
+            menu,
+            MF_STRING | claude_f,
+            CMD_TOGGLE_CLAUDE,
+            wide("Show Claude").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | google_f,
+            CMD_TOGGLE_GOOGLE,
+            wide("Show Google").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | chatgpt_f,
+            CMD_TOGGLE_CHATGPT,
+            wide("Show ChatGPT").as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-        let rem_f = if snap.config.display_mode == DisplayMode::Remaining { MF_CHECKED } else { 0 };
-        AppendMenuW(menu, MF_STRING | rem_f, CMD_TOGGLE_REMAINING, wide("Show Remaining % (instead of Used %)").as_ptr());
-        let dock_f = if snap.config.dock_left_of_tray { MF_CHECKED } else { 0 };
-        AppendMenuW(menu, MF_STRING | dock_f, CMD_SNAP_WEATHER, wide("Pin left of Weather / Tray").as_ptr());
+        let rem_f = if snap.config.display_mode == DisplayMode::Remaining {
+            MF_CHECKED
+        } else {
+            0
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING | rem_f,
+            CMD_TOGGLE_REMAINING,
+            wide("Show Remaining % (instead of Used %)").as_ptr(),
+        );
+        let dock_f = if snap.config.dock_left_of_tray {
+            MF_CHECKED
+        } else {
+            0
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING | dock_f,
+            CMD_SNAP_WEATHER,
+            wide("Pin left of Weather / Tray").as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, CMD_QUIT, wide("Quit").as_ptr());
 
@@ -944,20 +1113,16 @@ mod app {
                     if tray.is_null() {
                         return 0;
                     }
-                    // If Explorer restarted and parent changed, re-attach automatically.
                     if IS_CHILD.load(Relaxed) && GetParent(hwnd) != tray {
                         apply_theme_and_geometry(hwnd, false);
                         return 0;
                     }
-                    // Skip z-order and dock nudges completely while an auto-hide taskbar is off-screen.
                     let mut tb: RECT = zeroed();
                     if GetWindowRect(tray, &mut tb) != 0 {
                         let sh = GetSystemMetrics(SM_CYSCREEN);
                         if tb.top >= sh - 4 {
                             return 0;
                         }
-                        // Keep docked cleanly left of Weather / Tray if those controls resize.
-                        // If right-side children can't be enumerated (e.g. Start menu open), keep current x.
                         if !DRAGGING.load(Relaxed) && state::snapshot().config.dock_left_of_tray {
                             let w = WIDTH.load(Relaxed);
                             if let Some(target_x) = detect_right_anchor(tray, &tb, w) {
@@ -1091,12 +1256,14 @@ mod app {
                     CMD_REFRESH_ALL => {
                         state::shared().wake_claude.notify();
                         state::shared().wake_google.notify();
+                        state::shared().wake_chatgpt.notify();
                     }
                     CMD_REFRESH_CLAUDE => state::shared().wake_claude.notify(),
                     CMD_REFRESH_GOOGLE => state::shared().wake_google.notify(),
-                    CMD_VIEW_BOTH => set_view(hwnd, true, true),
-                    CMD_VIEW_CLAUDE => set_view(hwnd, true, false),
-                    CMD_VIEW_GOOGLE => set_view(hwnd, false, true),
+                    CMD_REFRESH_CHATGPT => state::shared().wake_chatgpt.notify(),
+                    CMD_TOGGLE_CLAUDE => toggle_provider(hwnd, Provider::Claude),
+                    CMD_TOGGLE_GOOGLE => toggle_provider(hwnd, Provider::Google),
+                    CMD_TOGGLE_CHATGPT => toggle_provider(hwnd, Provider::ChatGpt),
                     CMD_TOGGLE_REMAINING => {
                         state::with_state(|s| {
                             s.config.display_mode = match s.config.display_mode {

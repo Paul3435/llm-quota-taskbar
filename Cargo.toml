@@ -1,8 +1,8 @@
 [package]
 name = "llm-quota-taskbar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Claude and Google Gemini (Antigravity) plan usage embedded directly in the Windows taskbar"
+description = "Claude, Google Gemini (Antigravity), and ChatGPT (Codex) plan usage embedded directly in the Windows taskbar"
 license = "MIT"
 
 [build-dependencies]

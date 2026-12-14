@@ -8,6 +8,7 @@ pub const SEGMENTS: usize = 10;
 pub enum Provider {
     Claude,
     Google,
+    ChatGpt,
 }
 
 impl Provider {
@@ -15,6 +16,7 @@ impl Provider {
         match self {
             Provider::Claude => "Claude",
             Provider::Google => "Google",
+            Provider::ChatGpt => "ChatGPT",
         }
     }
 }
@@ -27,7 +29,7 @@ pub enum DisplayMode {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limit {
-    /// Percentage used in 0.0..=100.0 (consistent across Claude and Google).
+    /// Percentage used in 0.0..=100.0 (consistent across all providers).
     pub percent_used: f64,
     /// Unix timestamp (seconds) when this quota window resets.
     pub resets_at: Option<i64>,
@@ -42,20 +44,24 @@ impl Limit {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderUsage {
-    pub session: Limit,
-    pub weekly: Limit,
+    pub session: Option<Limit>,
+    pub weekly: Option<Limit>,
+    pub plan: Option<String>,
 }
 
 impl ProviderUsage {
-    /// Soonest future reset timestamp across both windows.
-    pub fn next_reset_after(self, now: i64) -> Option<i64> {
-        [self.session.resets_at, self.weekly.resets_at]
-            .into_iter()
-            .flatten()
-            .filter(|&t| t > now)
-            .min()
+    /// Soonest future reset timestamp across active windows.
+    pub fn next_reset_after(&self, now: i64) -> Option<i64> {
+        [
+            self.session.and_then(|l| l.resets_at),
+            self.weekly.and_then(|l| l.resets_at),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&t| t > now)
+        .min()
     }
 }
 
@@ -63,6 +69,12 @@ impl ProviderUsage {
 pub struct ClaudeCredentials {
     pub access_token: String,
     pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ChatGptCredentials {
+    pub access_token: String,
+    pub account_id: Option<String>,
 }
 
 pub fn parse_claude_credentials(json: &str) -> Result<ClaudeCredentials, String> {
@@ -82,13 +94,51 @@ pub fn parse_claude_credentials(json: &str) -> Result<ClaudeCredentials, String>
     })
 }
 
+pub fn parse_chatgpt_credentials(json: &str) -> Result<ChatGptCredentials, String> {
+    let v: Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("codex auth: {e}"))?;
+    let tokens = v.get("tokens");
+    let access_token = tokens
+        .and_then(|t| t.get("access_token"))
+        .and_then(Value::as_str)
+        .or_else(|| v.get("access_token").and_then(Value::as_str))
+        .filter(|s| !s.is_empty());
+    match access_token {
+        Some(tok) => {
+            let account_id = tokens
+                .and_then(|t| t.get("account_id"))
+                .and_then(Value::as_str)
+                .or_else(|| v.get("account_id").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Ok(ChatGptCredentials {
+                access_token: tok.to_owned(),
+                account_id,
+            })
+        }
+        None if v
+            .get("OPENAI_API_KEY")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()) =>
+        {
+            Err("API key mode (no ChatGPT plan)".into())
+        }
+        None => Err("Codex not logged in".into()),
+    }
+}
+
 pub fn parse_claude_usage(body: &str) -> Result<ProviderUsage, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("bad response: {e}"))?;
-    let session = claude_limit(&v, "five_hour", "session")
-        .ok_or_else(|| "no session limit in response".to_string())?;
-    let weekly = claude_limit(&v, "seven_day", "weekly_all")
-        .ok_or_else(|| "no weekly limit in response".to_string())?;
-    Ok(ProviderUsage { session, weekly })
+    let session = claude_limit(&v, "five_hour", "session");
+    let weekly = claude_limit(&v, "seven_day", "weekly_all");
+    if session.is_none() && weekly.is_none() {
+        return Err("no usage limits in response".into());
+    }
+    Ok(ProviderUsage {
+        session,
+        weekly,
+        plan: None,
+    })
 }
 
 fn claude_limit(v: &Value, key: &str, kind: &str) -> Option<Limit> {
@@ -143,7 +193,6 @@ pub fn parse_google_usage(body: &str) -> Result<ProviderUsage, String> {
         .and_then(Value::as_array)
         .ok_or_else(|| "no quota groups in agy response".to_string())?;
 
-    // Prefer the "Gemini Models" group; fall back to any group containing gemini-* buckets.
     let gemini_group = groups
         .iter()
         .find(|g| {
@@ -171,12 +220,17 @@ pub fn parse_google_usage(body: &str) -> Result<ProviderUsage, String> {
         .and_then(Value::as_array)
         .ok_or_else(|| "no buckets in Gemini group".to_string())?;
 
-    let session = google_bucket(buckets, "gemini-5h", "5h")
-        .ok_or_else(|| "no Gemini 5h limit".to_string())?;
-    let weekly = google_bucket(buckets, "gemini-weekly", "weekly")
-        .ok_or_else(|| "no Gemini weekly limit".to_string())?;
+    let session = google_bucket(buckets, "gemini-5h", "5h");
+    let weekly = google_bucket(buckets, "gemini-weekly", "weekly");
+    if session.is_none() && weekly.is_none() {
+        return Err("no Gemini limits".into());
+    }
 
-    Ok(ProviderUsage { session, weekly })
+    Ok(ProviderUsage {
+        session,
+        weekly,
+        plan: None,
+    })
 }
 
 fn google_bucket(buckets: &[Value], id: &str, window: &str) -> Option<Limit> {
@@ -205,6 +259,74 @@ fn google_bucket(buckets: &[Value], id: &str, window: &str) -> Option<Limit> {
     Some(Limit {
         percent_used: used,
         resets_at,
+    })
+}
+
+/// Parses `https://chatgpt.com/backend-api/wham/usage`.
+/// Classifies windows by `limit_window_seconds` (18000 = 5h, 604800 = 7d) because plans such
+/// as `prolite` / `pro` may expose only a weekly window in `primary_window` with `secondary_window: null`.
+pub fn parse_chatgpt_usage(body: &str, now: i64) -> Result<ProviderUsage, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("bad chatgpt json: {e}"))?;
+    let rl = v
+        .get("rate_limit")
+        .filter(|o| o.is_object())
+        .ok_or_else(|| "no rate_limit in response".to_string())?;
+
+    let mut session: Option<Limit> = None;
+    let mut weekly: Option<Limit> = None;
+
+    for (key, is_secondary) in [("primary_window", false), ("secondary_window", true)] {
+        let Some(w) = rl.get(key).filter(|o| o.is_object()) else {
+            continue;
+        };
+        let Some(pct) = w
+            .get("used_percent")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite())
+        else {
+            continue;
+        };
+        let resets_at = w
+            .get("reset_at")
+            .and_then(Value::as_i64)
+            .filter(|&t| t > 86_400)
+            .or_else(|| {
+                w.get("reset_after_seconds")
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s >= 0)
+                    .map(|s| now + s)
+            });
+        let limit = Limit {
+            percent_used: pct.clamp(0.0, 100.0),
+            resets_at,
+        };
+        match w.get("limit_window_seconds").and_then(Value::as_i64) {
+            Some(secs) if secs <= 86_400 => session = Some(limit),
+            Some(secs) if secs > 86_400 => weekly = Some(limit),
+            None if is_secondary => weekly = Some(limit),
+            None => session = Some(limit),
+            _ => {}
+        }
+    }
+
+    if session.is_none() && weekly.is_none() {
+        // Endpoint can return null windows before any request is logged in the current period.
+        session = Some(Limit {
+            percent_used: 0.0,
+            resets_at: None,
+        });
+    }
+
+    let plan = v
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Ok(ProviderUsage {
+        session,
+        weekly,
+        plan,
     })
 }
 
@@ -398,15 +520,18 @@ mod tests {
         let a = r#"{"five_hour":{"utilization":51.0,"resets_at":"2026-11-28T18:30:00.738038+00:00"},
                     "seven_day":{"utilization":9.0,"resets_at":null}}"#;
         let u = parse_claude_usage(a).unwrap();
-        assert_eq!(u.session.percent_used, 51.0);
-        assert!(u.session.resets_at.is_some());
-        assert_eq!(u.weekly.percent_used, 9.0);
-        assert_eq!(u.weekly.resets_at, None);
+        assert_eq!(u.session.unwrap().percent_used, 51.0);
+        assert!(u.session.unwrap().resets_at.is_some());
+        assert_eq!(u.weekly.unwrap().percent_used, 9.0);
+        assert_eq!(u.weekly.unwrap().resets_at, None);
 
         let b = r#"{"limits":[{"kind":"session","percent":25,"resets_at":"2026-10-31T21:59:59Z"},
                               {"kind":"weekly_all","percent":3,"resets_at":"2026-11-01T10:59:59Z"}]}"#;
         let u = parse_claude_usage(b).unwrap();
-        assert_eq!((u.session.percent_used, u.weekly.percent_used), (25.0, 3.0));
+        assert_eq!(
+            (u.session.unwrap().percent_used, u.weekly.unwrap().percent_used),
+            (25.0, 3.0)
+        );
         assert!(parse_claude_usage("{}").is_err());
     }
 
@@ -437,11 +562,13 @@ mod tests {
             }
         }"#;
         let u = parse_google_usage(sample).unwrap();
-        assert!((u.session.percent_used - 8.0).abs() < 1e-6);
-        assert!((u.weekly.percent_used - 30.0).abs() < 1e-6);
-        assert!(u.session.resets_at.is_some());
-        assert!(u.weekly.resets_at.is_some());
-        assert!((u.session.displayed_percent(DisplayMode::Remaining) - 92.0).abs() < 1e-6);
+        assert!((u.session.unwrap().percent_used - 8.0).abs() < 1e-6);
+        assert!((u.weekly.unwrap().percent_used - 30.0).abs() < 1e-6);
+        assert!(u.session.unwrap().resets_at.is_some());
+        assert!(u.weekly.unwrap().resets_at.is_some());
+        assert!(
+            (u.session.unwrap().displayed_percent(DisplayMode::Remaining) - 92.0).abs() < 1e-6
+        );
     }
 
     #[test]
@@ -454,18 +581,53 @@ mod tests {
             ]}]}}
         }"#;
         let u = parse_google_usage(sample).unwrap();
-        assert_eq!(u.session.percent_used, 0.0);
-        assert_eq!(u.session.resets_at, None);
-        assert_eq!(u.weekly.resets_at, None);
+        assert_eq!(u.session.unwrap().percent_used, 0.0);
+        assert_eq!(u.session.unwrap().resets_at, None);
+        assert_eq!(u.weekly.unwrap().resets_at, None);
     }
 
     #[test]
-    fn claude_credentials_parsing() {
+    fn chatgpt_prolite_weekly_only_and_dual_window() {
+        let prolite = r#"{
+            "plan_type":"prolite",
+            "rate_limit":{
+                "primary_window":{"used_percent":3,"limit_window_seconds":604800,"reset_after_seconds":601181,"reset_at":1797855216},
+                "secondary_window":null
+            }
+        }"#;
+        let u = parse_chatgpt_usage(prolite, 1797254035).unwrap();
+        assert_eq!(u.session, None);
+        assert_eq!(u.weekly.unwrap().percent_used, 3.0);
+        assert_eq!(u.weekly.unwrap().resets_at, Some(1797855216));
+        assert_eq!(u.plan.as_deref(), Some("prolite"));
+
+        let plus = r#"{
+            "plan_type":"plus",
+            "rate_limit":{
+                "primary_window":{"used_percent":42,"limit_window_seconds":18000,"reset_at":1797270000},
+                "secondary_window":{"used_percent":18,"limit_window_seconds":604800,"reset_at":1797855000}
+            }
+        }"#;
+        let u2 = parse_chatgpt_usage(plus, 1797254035).unwrap();
+        assert_eq!(u2.session.unwrap().percent_used, 42.0);
+        assert_eq!(u2.weekly.unwrap().percent_used, 18.0);
+    }
+
+    #[test]
+    fn credentials_parsing() {
         let c = parse_claude_credentials(
             r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":123}}"#,
         )
         .unwrap();
         assert_eq!((c.access_token.as_str(), c.expires_at_ms), ("tok", Some(123)));
         assert!(parse_claude_credentials("{}").is_err());
+
+        let g = parse_chatgpt_credentials(
+            r#"{"tokens":{"access_token":"at","account_id":"acc1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(g.access_token, "at");
+        assert_eq!(g.account_id.as_deref(), Some("acc1"));
+        assert!(parse_chatgpt_credentials(r#"{"OPENAI_API_KEY":"sk-x"}"#).is_err());
     }
 }

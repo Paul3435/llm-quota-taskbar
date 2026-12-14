@@ -10,6 +10,7 @@ pub struct Config {
     pub dock_left_of_tray: bool,
     pub show_claude: bool,
     pub show_google: bool,
+    pub show_chatgpt: bool,
     pub display_mode: DisplayMode,
 }
 
@@ -20,6 +21,7 @@ impl Default for Config {
             dock_left_of_tray: true,
             show_claude: true,
             show_google: true,
+            show_chatgpt: true,
             display_mode: DisplayMode::Used,
         }
     }
@@ -27,7 +29,7 @@ impl Default for Config {
 
 impl Config {
     pub fn visible_count(&self) -> usize {
-        (self.show_claude as usize) + (self.show_google as usize)
+        (self.show_claude as usize) + (self.show_google as usize) + (self.show_chatgpt as usize)
     }
 
     fn path() -> Option<PathBuf> {
@@ -50,12 +52,17 @@ impl Config {
         };
         let show_claude = v.get("show_claude").and_then(Value::as_bool).unwrap_or(true);
         let show_google = v.get("show_google").and_then(Value::as_bool).unwrap_or(true);
-        // Never allow both providers to be hidden simultaneously.
-        let (show_claude, show_google) = if !show_claude && !show_google {
-            (true, true)
-        } else {
-            (show_claude, show_google)
-        };
+        let show_chatgpt = v
+            .get("show_chatgpt")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        // Never allow all providers to be hidden simultaneously.
+        let (show_claude, show_google, show_chatgpt) =
+            if !show_claude && !show_google && !show_chatgpt {
+                (true, true, true)
+            } else {
+                (show_claude, show_google, show_chatgpt)
+            };
         let display_mode = match v.get("display_mode").and_then(Value::as_str) {
             Some("remaining") => DisplayMode::Remaining,
             _ => DisplayMode::Used,
@@ -72,6 +79,7 @@ impl Config {
             dock_left_of_tray,
             show_claude,
             show_google,
+            show_chatgpt,
             display_mode,
         }
     }
@@ -92,6 +100,7 @@ impl Config {
             "dock_left_of_tray": self.dock_left_of_tray,
             "show_claude": self.show_claude,
             "show_google": self.show_google,
+            "show_chatgpt": self.show_chatgpt,
             "display_mode": match self.display_mode {
                 DisplayMode::Used => "used",
                 DisplayMode::Remaining => "remaining",

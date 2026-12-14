@@ -17,6 +17,7 @@ pub struct ProviderSnapshot {
 pub struct AppSnapshot {
     pub claude: ProviderSnapshot,
     pub google: ProviderSnapshot,
+    pub chatgpt: ProviderSnapshot,
     pub config: Config,
 }
 
@@ -25,6 +26,7 @@ impl Default for AppSnapshot {
         Self {
             claude: ProviderSnapshot::default(),
             google: ProviderSnapshot::default(),
+            chatgpt: ProviderSnapshot::default(),
             config: Config::default(),
         }
     }
@@ -74,6 +76,7 @@ pub struct Shared {
     pub data: Mutex<AppSnapshot>,
     pub wake_claude: WakeSignal,
     pub wake_google: WakeSignal,
+    pub wake_chatgpt: WakeSignal,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -83,10 +86,12 @@ pub fn init(config: Config) {
         data: Mutex::new(AppSnapshot {
             claude: ProviderSnapshot::default(),
             google: ProviderSnapshot::default(),
+            chatgpt: ProviderSnapshot::default(),
             config,
         }),
         wake_claude: WakeSignal::new(),
         wake_google: WakeSignal::new(),
+        wake_chatgpt: WakeSignal::new(),
     });
 }
 
@@ -95,6 +100,7 @@ pub fn shared() -> &'static Shared {
         data: Mutex::new(AppSnapshot::default()),
         wake_claude: WakeSignal::new(),
         wake_google: WakeSignal::new(),
+        wake_chatgpt: WakeSignal::new(),
     })
 }
 
@@ -115,6 +121,7 @@ pub fn set_fetching(provider: Provider, fetching: bool) {
     with_state(|s| match provider {
         Provider::Claude => s.claude.fetching = fetching,
         Provider::Google => s.google.fetching = fetching,
+        Provider::ChatGpt => s.chatgpt.fetching = fetching,
     });
 }
 
@@ -123,6 +130,7 @@ pub fn update_ok(provider: Provider, usage: ProviderUsage, now_epoch: i64) {
         let p = match provider {
             Provider::Claude => &mut s.claude,
             Provider::Google => &mut s.google,
+            Provider::ChatGpt => &mut s.chatgpt,
         };
         p.usage = Some(usage);
         p.error = None;
@@ -136,6 +144,7 @@ pub fn update_err(provider: Provider, err: String) {
         let p = match provider {
             Provider::Claude => &mut s.claude,
             Provider::Google => &mut s.google,
+            Provider::ChatGpt => &mut s.chatgpt,
         };
         p.error = Some(err);
         p.fetching = false;
